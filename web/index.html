@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="autowork-token" content="__AUTOWORK_TOKEN__">
+  <title>自动工单</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <main class="page">
+    <header>
+      <p class="eyebrow">本机</p>
+      <h1>自动工单</h1>
+      <p class="lead">问答把结果交给客户。改代码要给出源码目录或网址，由 Antigravity、Grok、Cursor、Codex、Claude 分配规划、编码和审查。</p>
+    </header>
+    <div id="banner" class="banner" hidden></div>
+    <details class="card" id="rihui-admin">
+      <summary>日汇智能体</summary>
+      <label>登录名<input id="rihui-user" autocomplete="off"></label>
+      <label>显示名<input id="rihui-name" autocomplete="off"></label>
+      <label>密码<input id="rihui-pass" type="password" autocomplete="new-password"></label>
+      <div class="actions"><button type="button" id="rihui-save">写入配置文件</button></div>
+    </details>
+    <div class="modes" id="modes">
+      <button type="button" data-mode="qa" class="active">问答</button>
+      <button type="button" data-mode="code">改代码</button>
+    </div>
+    <form id="job" class="panel">
+      <label>要做什么
+        <textarea name="prompt" required placeholder="用一句话说清楚要它做什么"></textarea>
+      </label>
+      <label id="source-label" hidden>源码目录或网址
+        <input name="source" placeholder="D:\repo 或 https://...">
+      </label>
+      <div class="actions"><button type="submit">开始</button></div>
+    </form>
+    <section class="card">
+      <h2>五个 CLI</h2>
+      <div id="providers" class="provider-row"></div>
+    </section>
+    <section class="card">
+      <h2>进度</h2>
+      <div id="steps" class="steps"></div>
+    </section>
+    <section class="split">
+      <section class="ledger">
+        <h2>记录</h2>
+        <div id="list"></div>
+      </section>
+      <section class="card">
+        <h2 id="out-title">给客户</h2>
+        <p id="out-meta" class="help"></p>
+        <pre class="console" id="log">还没有开始。</pre>
+        <div class="actions" id="out-actions"></div>
+      </section>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

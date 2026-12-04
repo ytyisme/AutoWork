@@ -1,0 +1,142 @@
+:root {
+  color: #e8f1ff;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 16px;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100dvh; }
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background:
+    linear-gradient(180deg, rgba(5, 8, 16, 0.12) 0%, rgba(5, 8, 16, 0.02) 46%, rgba(5, 8, 16, 0.78) 100%),
+    url("/agent-bg.png") center top / cover no-repeat;
+  background-color: #05070d;
+}
+button, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+.phone {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  padding: calc(16px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom));
+  max-width: 560px;
+}
+#banner[hidden] + #login { margin-top: auto; }
+#banner:not([hidden]) { margin-top: auto; }
+#banner:not([hidden]) + #login { margin-top: 12px; }
+header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.eyebrow { margin: 0; color: #9fd4ff; letter-spacing: 0.22em; font-size: 12px; }
+h1 { margin: 2px 0 0; font-size: 30px; font-weight: 650; text-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
+header button, form button {
+  min-height: 44px;
+  border: 0;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #d7ecff, #7eb6ff);
+  color: #071018;
+  padding: 8px 18px;
+  font-weight: 650;
+}
+header button { background: rgba(8, 14, 24, 0.45); color: #e8f1ff; border: 1px solid rgba(255, 255, 255, 0.28); }
+.banner {
+  margin-top: 12px;
+  background: rgba(92, 24, 32, 0.72);
+  border: 1px solid rgba(255, 176, 176, 0.45);
+  color: #ffe8e8;
+  padding: 10px 12px;
+  border-radius: 12px;
+}
+.panel, .composer, .bubble {
+  background: rgba(8, 14, 24, 0.62);
+  border: 1px solid rgba(190, 220, 255, 0.28);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(16px);
+}
+.panel { padding: 14px 14px 12px; border-radius: 18px; }
+label { display: block; margin: 8px 0; color: #d5e6ff; }
+input, textarea {
+  width: 100%;
+  margin-top: 6px;
+  font-size: 16px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(190, 220, 255, 0.35);
+  background: rgba(255, 255, 255, 0.92);
+  color: #102033;
+}
+#chat { flex: 1; display: flex; flex-direction: column; min-height: 0; margin-top: 12px; }
+.thread { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 10px; padding-bottom: 8px; }
+.bubble { max-width: 88%; padding: 10px 12px; border-radius: 16px; white-space: pre-wrap; word-break: break-word; }
+.bubble.customer { align-self: flex-end; background: rgba(216, 236, 255, 0.92); color: #102033; }
+.bubble.cli { align-self: flex-start; }
+.who { display: block; font-size: 12px; opacity: 0.72; margin-bottom: 4px; }
+.composer {
+  margin-top: 8px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+.picks { display: flex; gap: 8px; overflow-x: auto; padding: 0 4px 8px; }
+.pick { position: relative; flex: 0 0 auto; }
+.pick img { width: 64px; height: 64px; object-fit: cover; border-radius: 12px; display: block; }
+.pick button {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  background: #111;
+  color: #fff;
+}
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 56px;
+  padding: 6px 8px 6px 6px;
+  border-radius: 999px;
+  background: #fff;
+  color: #1c1c1c;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+}
+.composer .icon-btn, .composer .send {
+  width: 40px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+.composer .icon-btn { background: #f2f3f5; color: #222; font-size: 28px; line-height: 1; }
+.ask-input {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 8px 2px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: #1c1c1c;
+}
+.ask-input:focus { outline: none; }
+.model { color: #8d8d8d; font-size: 14px; white-space: nowrap; }
+.composer .send { background: #1c1c1c; color: #fff; }
+.composer .send svg { width: 20px; height: 20px; display: block; margin: 0 auto; }
+.bubble video { display: block; width: min(100%, 280px); aspect-ratio: 9 / 16; background: #000; object-fit: contain; margin-top: 8px; border-radius: 12px; }
+@media (min-width: 900px) {
+  body::before {
+    background:
+      linear-gradient(90deg, rgba(5, 8, 16, 0.08) 0%, rgba(5, 8, 16, 0.28) 38%, rgba(5, 8, 16, 0.78) 72%),
+      url("/agent-bg.png") left center / auto 100% no-repeat;
+    background-color: #05070d;
+  }
+  .phone { margin-left: auto; margin-right: 7vw; padding-top: 36px; max-width: 420px; }
+}

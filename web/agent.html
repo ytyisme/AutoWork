@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#070b14">
+  <title>日汇智能体</title>
+  <link rel="stylesheet" href="/agent.css">
+</head>
+<body>
+  <main class="phone">
+    <header>
+      <div>
+        <p class="eyebrow">日汇</p>
+        <h1>日汇智能体</h1>
+      </div>
+      <button type="button" id="logout" hidden>退出</button>
+    </header>
+    <p id="banner" class="banner" hidden></p>
+    <section id="login" class="panel">
+      <form id="login-form">
+        <label>登录名<input name="username" autocomplete="username" required></label>
+        <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit">登录</button>
+      </form>
+    </section>
+    <section id="chat" hidden>
+      <div id="thread" class="thread"></div>
+      <form id="ask" class="composer">
+        <div id="picks" class="picks"></div>
+        <div class="bar">
+          <button type="button" id="add-image" class="icon-btn" aria-label="添加图片">+</button>
+          <input id="images" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple hidden>
+          <input name="prompt" class="ask-input" placeholder="输入框" enterkeyhint="send" autocomplete="off">
+          <span class="model">Grok</span>
+          <button type="submit" class="send" aria-label="发送">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V6M12 6l-6 6M12 6l6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+      </form>
+    </section>
+  </main>
+  <script src="/agent.js"></script>
+</body>
+</html>

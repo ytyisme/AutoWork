@@ -1,0 +1,5 @@
+# cmd.exe and Windows PowerShell 5 consume these bytes as stored.
+# -text keeps CRLF and the ps1 UTF-8 BOM in the blob, checkout, and git archive.
+scripts/launch.bat -text
+scripts/launch.ps1 -text
+*.sh text eol=lf

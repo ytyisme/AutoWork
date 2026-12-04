@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.autowork/
+data/
+*.db
+session.token
+config/rihui.users.json
+config/rihui.sessions.json
+.pytest_cache/
+
+/run/
+/config/public-hosts.txt
