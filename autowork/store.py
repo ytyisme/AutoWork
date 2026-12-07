@@ -128,6 +128,7 @@ class Store:
     def settings(self) -> dict:
         data = json.loads(self.get_kv("settings"))
         data.setdefault("qa_provider", "")
+        data.setdefault("strategy", "economy")
         providers = data.get("providers")
         if isinstance(providers, dict):
             for name, item in clone_settings()["providers"].items():
@@ -219,22 +220,44 @@ class Store:
             row = self.conn.execute("SELECT COUNT(*) AS n FROM tasks WHERE status=?", (status,)).fetchone()
             return int(row["n"])
 
-    def take_next_queued(self, owner: str) -> dict | None:
+    def active_providers(self, statuses: tuple[str, ...] = ("running",)) -> set[str]:
+        marks = ",".join("?" for _ in statuses)
         with self.lock:
-            row = self.conn.execute(
-                "SELECT id FROM tasks WHERE status='queued' ORDER BY seq ASC LIMIT 1"
-            ).fetchone()
-            if row is None:
-                return None
-            started = now()
-            cur = self.conn.execute(
-                "UPDATE tasks SET status='running', started_at=?, owner=? WHERE id=? AND status='queued'",
-                (started, owner, row["id"]),
-            )
-            self.conn.commit()
-            if cur.rowcount != 1:
-                return None
-            return self.get_task(row["id"])
+            rows = self.conn.execute(
+                f"SELECT DISTINCT provider FROM tasks WHERE status IN ({marks})",
+                statuses,
+            ).fetchall()
+            return {row["provider"] for row in rows}
+
+    def take_next_queued(self, owner: str, blocked: frozenset | set = frozenset()) -> dict | None:
+        """按排队顺序取一条任务。同一个 CLI 已有任务在跑、或正在探测额度时跳过它，等它空闲再轮到。"""
+        with self.lock:
+            busy = self.active_providers(("running",)) | set(blocked)
+            rows = self.conn.execute(
+                "SELECT seq, id, provider, detail_json FROM tasks WHERE status='queued' ORDER BY seq ASC"
+            ).fetchall()
+            held = set()
+            for active in self.conn.execute("SELECT detail_json FROM tasks WHERE status IN ('running','unconfirmed')").fetchall():
+                detail = json.loads(active["detail_json"])
+                if detail.get("session_id"):
+                    held.add(detail["session_id"])
+            rows = sorted(rows, key=lambda row: (json.loads(row["detail_json"]).get("queue_order") or row["seq"], row["seq"]))
+            for row in rows:
+                identity = json.loads(row["detail_json"]).get("session_id")
+                if identity and identity in held:
+                    continue
+                if identity:
+                    held.add(identity)
+                if row["provider"] in busy:
+                    continue
+                cur = self.conn.execute(
+                    "UPDATE tasks SET status='running', started_at=?, owner=? WHERE id=? AND status='queued'",
+                    (now(), owner, row["id"]),
+                )
+                self.conn.commit()
+                if cur.rowcount == 1:
+                    return self.get_task(row["id"])
+            return None
 
     def mark_started_process(self, task_id: str, pid: int, detail: dict) -> None:
         with self.lock:
@@ -242,6 +265,11 @@ class Store:
                 "UPDATE tasks SET pid=?, detail_json=? WHERE id=? AND status='running'",
                 (pid, json.dumps(detail, ensure_ascii=False), task_id),
             )
+            self.conn.commit()
+
+    def update_detail(self, task_id: str, detail: dict) -> None:
+        with self.lock:
+            self.conn.execute("UPDATE tasks SET detail_json=? WHERE id=? AND status IN ('queued','running')", (json.dumps(detail, ensure_ascii=False), task_id))
             self.conn.commit()
 
     def set_signal(self, task_id: str, *, approval: bool = False, auth: bool = False) -> None:
@@ -327,6 +355,7 @@ class Store:
     def recover_running(self) -> int:
         """重启后不接管任何进程。运行中的记录改成已中断。"""
         with self.lock:
+            interrupted = self.conn.execute("SELECT id FROM tasks WHERE status='running'").fetchall()
             cur = self.conn.execute(
                 """
                 UPDATE tasks
@@ -341,6 +370,9 @@ class Store:
                 ),
             )
             self.conn.commit()
+            from autowork.sessions import complete
+            for row in interrupted:
+                complete(self, self.get_task(row["id"]), "")
             return cur.rowcount
 
     def append_log(self, task_id: str, text: str, max_bytes: int) -> bool:
@@ -446,7 +478,7 @@ class Store:
                     """
                     SELECT COUNT(*) AS n, COALESCE(SUM(output_chars), 0) AS chars
                       FROM tasks
-                     WHERE provider=? AND status NOT IN ('queued')
+                     WHERE provider=? AND pid IS NOT NULL
                     """,
                     (provider,),
                 ).fetchone()
@@ -455,16 +487,24 @@ class Store:
                     """
                     SELECT COUNT(*) AS n, COALESCE(SUM(output_chars), 0) AS chars
                       FROM tasks
-                     WHERE status NOT IN ('queued') AND mock=0
+                     WHERE pid IS NOT NULL AND mock=0
                     """
                 ).fetchone()
         chars = int(row["chars"] or 0)
+        with self.lock:
+            rows = self.conn.execute("SELECT provider,detail_json FROM tasks WHERE pid IS NOT NULL AND mock=0").fetchall()
+            details = [json.loads(item["detail_json"]) for item in rows if not provider or item["provider"] == provider]
         return {
             "label": "本地会话估计",
             "source": "AutoWork 自己记录的任务次数和已保存输出字符",
             "note": "不是账户配额，不和其他供应商合并，也不能当成计费数字。",
             "task_count": int(row["n"] or 0),
             "output_chars": chars,
+            "input_chars": sum(item.get("input_chars", 0) for item in details),
+            "resume_count": sum(bool(item.get("resumed")) for item in details),
+            "reused_chars": sum(item.get("reused_chars", 0) for item in details),
+            "measured_usage": [item["usage_measured"] for item in details if item.get("usage_measured") is not None],
+            "measured_note": "仅供应商结构化结果实际报告值；未报告的用量未知。复用字符仅表示原生续接时已有摘要大小，不能当作缓存 token。",
             "rough_tokens": chars // 4,
             "rough_tokens_note": "按已保存字符数除以 4 粗算，只给本地对照。",
         }

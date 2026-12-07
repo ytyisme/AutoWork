@@ -12,7 +12,7 @@
     <header>
       <p class="eyebrow">本机</p>
       <h1>自动工单</h1>
-      <p class="lead">问答把结果交给客户。改代码要给出源码目录或网址，由 Antigravity、Grok、Cursor、Codex、Claude 分配规划、编码和审查。</p>
+      <p class="lead">默认一个 CLI 完成编码和自查；复杂任务可选择审查或协作策略。失败后停止，不自动重跑。</p>
     </header>
     <div id="banner" class="banner" hidden></div>
     <details class="card" id="rihui-admin">
@@ -27,6 +27,11 @@
       <button type="button" data-mode="code">改代码</button>
     </div>
     <form id="job" class="panel">
+      <label>会话<select id="conversation"><option value="">新会话</option></select></label>
+      <div class="actions"><button type="button" id="new-session">新建会话</button><button type="button" id="clear-memory">清除此会话记忆</button></div>
+      <label>执行策略<select id="strategy"><option value="economy">省额度：单 CLI 编码与自查</option><option value="balanced">均衡：高复杂度加审查</option><option value="collaborate">协作：规划、编码、审查</option></select></label>
+      <label>复杂度<select id="complexity"><option value="低">低</option><option value="中" selected>中</option><option value="高">高</option></select></label>
+      <label>选择 / 切换 AI（发送才执行）<select id="provider"><option value="">自动 / 优先原会话</option><option value="agy">Antigravity</option><option value="grok">Grok</option><option value="cursor">Cursor</option><option value="codex">Codex</option><option value="claude">Claude</option></select></label>
       <label>要做什么
         <textarea name="prompt" required placeholder="用一句话说清楚要它做什么"></textarea>
       </label>
@@ -35,6 +40,9 @@
       </label>
       <div class="actions"><button type="submit">开始</button></div>
     </form>
+    <details class="card"><summary>记忆管理</summary><p class="help">项目主文档是权威。修改或删除记忆后原生绑定失效，旧任务不能恢复已清内容。</p><label>所属用户（空为管理端）<input id="memory-owner"></label><button id="memory-load" type="button">查看记忆</button><label>范围<select id="memory-scope"><option value="user">用户</option><option value="project">项目</option><option value="session">会话</option><option value="task">任务</option></select></label><label>标识（用户范围留空）<input id="memory-id"></label><label>内容<textarea id="memory-text"></textarea></label><button id="memory-save" type="button">保存</button><button id="memory-delete" type="button">删除</button><div id="memories"></div></details>
+    <details class="card"><summary>本地操作（零 AI 调用）</summary><label>项目绝对目录<input id="local-project"></label><select id="local-operation"><option value="git-status">Git 状态</option><option value="files">已跟踪文件查询</option><option value="tests">AutoWork 既有测试入口</option></select><button type="button" id="local-run">执行本地操作</button><pre id="local-result"></pre></details>
+    <section class="card"><h2>额度、忙闲与用量</h2><pre id="usage"></pre><p class="help">额度为零时等待；可在会话中手动选择其他 AI 并明确发送交接。未知额度不代表可用。</p></section>
     <section class="card">
       <h2>五个 CLI</h2>
       <div id="providers" class="provider-row"></div>

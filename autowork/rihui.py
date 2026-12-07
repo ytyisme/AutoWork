@@ -109,10 +109,10 @@ def logout(store: Store, token: str) -> None:
             _save_sessions(path)
 
 
-def ask(store: Store, username: str, prompt: str, images: list | None = None) -> dict:
+def ask(store: Store, username: str, prompt: str, images: list | None = None, session_id: str = "", provider: str = "") -> dict:
     if not username:
         raise PermissionError("请先登录")
-    body = {"mode": "qa", "prompt": prompt, "images": images or []}
+    body = {"mode": "qa", "prompt": prompt, "images": images or [], "session_id": session_id, "provider": provider}
     return create_job(store, body, owner=username)
 
 

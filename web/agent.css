@@ -16,7 +16,9 @@ body::before {
     url("/agent-bg.png") center top / cover no-repeat;
   background-color: #05070d;
 }
-button, input, textarea { font: inherit; color: inherit; }
+button, input, textarea, select { font: inherit; color: inherit; }
+.session-controls { display: flex; gap: 8px; flex-wrap: wrap; padding: 8px 0; }
+.session-controls select { max-width: 220px; background: #101828; color: #fff; border: 1px solid #384457; padding: 6px; }
 button { cursor: pointer; }
 .phone {
   min-height: 100dvh;

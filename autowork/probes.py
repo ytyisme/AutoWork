@@ -7,18 +7,21 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from datetime import datetime, timezone
 
 from autowork.adapters import command_argv
-from autowork.config import REAL_PROVIDERS, STALE_AFTER_SEC
+from autowork.config import REAL_PROVIDERS, SHARED_QUOTA, STALE_AFTER_SEC
 from autowork.discover import discover
 from autowork.events import redact
 from autowork.process import child_env, kill_tree, spawn
 from autowork.safety import assert_no_bypass
 
 _LOCK = threading.Lock()
+# 定期探测每 30 分钟一次，额度数字最多信 60 分钟。
+USAGE_MAX_AGE_SEC = 60 * 60
 
 SOURCES = {
     "agy_version": "可执行文件 --version。不发送提示词。",
@@ -32,7 +35,7 @@ SOURCES = {
     "agy_auth": "本次核对的 Headless 文档没有单独的非交互登录状态命令。不发送提示词去试探。",
     "grok_auth": "本次核对的 CLI Reference 没有只读 whoami。grok login 会开始登录，因此不运行。",
     "agy_usage": "https://antigravity.google/docs/cli/headless 说明 /usage 由 CLI 自己回答，并建议单独执行 agy -p /usage。该页没有把 JSON 配额结构写成稳定、保证不计费的接口。",
-    "grok_usage": "https://docs.x.ai/build/cli/reference 的子命令表没有 usage。交互式 /usage 在 modes 页面。grok usage --json 仍是待验证命令，且可能牵涉守护进程。",
+    "grok_usage": "本机 Grok 1.0.100 usage --help 已确认 usage --json 参数；实际读取需要 CLI 后台服务。默认不增加自动探测，不为探测启动后台服务；无有效采样时额度未知。",
     "cursor_usage": "公开文档有交互式 /usage，没有稳定的非交互账户配额接口。",
     "codex_usage": "交互式 /usage 不是独立稳定命令。不使用实验性 app-server，也不读取 cookies。",
     "claude_usage": "没有把交互式用量命令当成稳定的非交互配额接口。不发送提示词。",
@@ -271,6 +274,7 @@ def _usage_summary(provider: str, code: int | None, stdout: str, stderr: str) ->
     if provider == "agy":
         groups, usage = _agy_groups(payload)
         extra["fields"] = {"groups": groups, "usage": usage}
+        extra["remaining_percent"] = _agy_remaining(payload)
         if isinstance(usage, dict) and any(int(usage.get(key) or 0) > 0 for key in ("input_tokens", "output_tokens", "total_tokens")):
             extra["warning"] += " 返回的 token 计数大于 0，不能假定这次没有消耗额度。"
         if groups:
@@ -281,6 +285,50 @@ def _usage_summary(provider: str, code: int | None, stdout: str, stderr: str) ->
         extra["fields"] = {"keys": sorted(payload.keys())[:40], "preview": redact(json.dumps(payload, ensure_ascii=False), 1500)}
         return "unverified_sample", "命令返回了 JSON。官方参考页未把该命令列为稳定配额接口，数字仅作未验证原文。", extra
     return "unknown", "JSON 不是对象。不填剩余额度。", extra
+
+
+_REMAINING = re.compile(r"Limit Remaining\t(\d{1,3})%")
+
+
+def _agy_remaining(payload) -> float | None:
+    """各分组的周限、5 小时限剩余百分比里取最小的，代表当前最紧的那一项。"""
+    text = payload.get("response") if isinstance(payload, dict) else None
+    if not isinstance(text, str):
+        return None
+    values = [int(item) for item in _REMAINING.findall(text)]
+    return float(min(values)) if values else None
+
+
+def remaining_percent(store, provider: str) -> float | None:
+    """给调度用：只有 60 分钟内采到的数字才算数，过了就当未知。共用额度的 CLI 互相借用采样。"""
+    for member in _quota_group(provider):
+        value = _fresh_remaining(store, member)
+        if value is not None:
+            return value
+    return None
+
+
+def _quota_group(provider: str) -> tuple[str, ...]:
+    for group in SHARED_QUOTA:
+        if provider in group:
+            return (provider, *(name for name in group if name != provider))
+    return (provider,)
+
+
+def _fresh_remaining(store, provider: str) -> float | None:
+    saved = _load(store, provider, "usage")
+    if not saved or not saved.get("sampled_at"):
+        return None
+    try:
+        sampled = datetime.fromisoformat(saved["sampled_at"])
+    except ValueError:
+        return None
+    if sampled.tzinfo is None:
+        sampled = sampled.replace(tzinfo=timezone.utc)
+    if (datetime.now(timezone.utc) - sampled).total_seconds() > USAGE_MAX_AGE_SEC:
+        return None
+    value = saved.get("remaining_percent")
+    return float(value) if isinstance(value, (int, float)) else None
 
 
 def _agy_groups(payload: dict) -> tuple[list | None, dict | None]:

@@ -153,6 +153,7 @@ def validate_profiles(items: list) -> list[dict]:
                 "complexity": complexity,
                 "preference": preference,
                 "enabled": bool(raw.get("enabled", True)),
+                "cost": _score(raw.get("cost", 50), "相对成本"),
                 "notes": notes,
             }
         )

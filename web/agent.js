@@ -6,6 +6,17 @@ const logoutBtn = document.querySelector("#logout");
 const picks = document.querySelector("#picks");
 const imageInput = document.querySelector("#images");
 let pictures = [];
+let authGeneration = 0;
+let refreshSerial = 0;
+const conversation = document.querySelector("#conversation");
+async function loadSessions() {
+  const value = conversation.value;
+  const generation = authGeneration;
+  const data = await api("/api/agent/sessions");
+  if (generation !== authGeneration || value !== conversation.value) return;
+  conversation.innerHTML = '<option value="">历史 / 新会话</option>' + data.sessions.map((item) => `<option value="${esc(item.id)}">${esc(item.title)} · ${esc(item.continuity)}</option>`).join("");
+  conversation.value = value;
+}
 const STATUS = { queued: "排队", running: "正在回复", succeeded: "完成", failed: "失败", cancelled: "已停止", timed_out: "超时" };
 
 function esc(value) {
@@ -15,6 +26,7 @@ function esc(value) {
 }
 
 async function api(path, options = {}) {
+  const generation = authGeneration;
   const response = await fetch(path, {
     method: options.method || "GET",
     headers: options.body ? { "Content-Type": "application/json" } : {},
@@ -22,11 +34,13 @@ async function api(path, options = {}) {
     credentials: "same-origin"
   });
   const data = await response.json().catch(() => ({}));
+  if (generation !== authGeneration) throw Object.assign(new Error("会话已切换"), { stale: true });
   if (!response.ok) throw new Error(data.error || "请求失败");
   return data;
 }
 
 function showError(error) {
+  if (error?.stale) return;
   banner.hidden = false;
   banner.textContent = error && error.message ? error.message : "连不上服务";
 }
@@ -77,10 +91,11 @@ function render(jobs) {
     (job.stages || []).forEach((stage) => {
       const live = stage.status === "running" || stage.status === "queued";
       const hasVideo = (job.videos || []).length > 0;
-      const waiting = job.mode === "video" ? "正在生成视频…" : "正在回复…";
+      const waiting = stage.status === "queued" ? stage.wait_reason || "排队中，轮到这个 CLI 空闲时开始。" : (job.mode === "video" ? "正在生成视频…" : "正在回复…");
       const text = hasVideo ? "" : (stage.text || (live ? waiting : (stage.error || "还没有回复")));
-      html.push(bubble("cli", STATUS[stage.status] || stage.status, text, videoTags(job)));
+      html.push(bubble("cli", `${stage.name || stage.provider} · ${STATUS[stage.status] || stage.status} · ${stage.continuity || "等待续接"}`, text, videoTags(job)));
     });
+    if (job.status === "running") html.push(`<div class="session-controls"><button type="button" data-cancel="${esc(job.id)}">停止工单</button>${job.stages.some((stage) => stage.status === "queued") && !job.images?.length ? `<button type="button" data-handoff="${esc(job.id)}">取消排队并交接所选 AI</button>` : ""}</div>`);
   });
   const next = html.join("");
   if (next === drawn) return;
@@ -104,14 +119,20 @@ function render(jobs) {
 }
 
 async function refresh() {
+  const serial = ++refreshSerial;
+  const identity = conversation.value;
   const data = await api("/api/agent/thread");
-  render(data.jobs || []);
+  await loadSessions();
+  if (serial !== refreshSerial || identity !== conversation.value) return [];
+  render((data.jobs || []).filter((job) => !conversation.value || job.session_id === conversation.value));
   return data.jobs || [];
 }
 
 document.querySelector("#login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.target;
+  authGeneration += 1;
+  conversation.value = ""; drawn = ""; threadEl.innerHTML = "";
   try {
     await api("/api/agent/login", {
       method: "POST",
@@ -164,7 +185,8 @@ document.querySelector("#ask").addEventListener("submit", async (event) => {
   try {
     const images = [];
     for (const item of pictures) images.push({ data: await fileData(item.file) });
-    await api("/api/agent/ask", { method: "POST", body: { prompt, images } });
+    const data = await api("/api/agent/ask", { method: "POST", body: { prompt, images, session_id: conversation.value, provider: document.querySelector("#provider").value } });
+    await loadSessions(); conversation.value = data.job.session_id;
     form.prompt.value = "";
     pictures.forEach((item) => URL.revokeObjectURL(item.url));
     pictures = [];
@@ -178,8 +200,27 @@ document.querySelector("#ask").addEventListener("submit", async (event) => {
 });
 
 logoutBtn.addEventListener("click", async () => {
+  authGeneration += 1;
+  refreshSerial += 1;
   await api("/api/agent/logout", { method: "POST", body: {} });
   showLogin();
+  conversation.value = ""; drawn = ""; threadEl.innerHTML = "";
+});
+
+conversation.addEventListener("change", () => refresh().catch(showError));
+threadEl.addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-cancel], [data-handoff]");
+  if (!button) return;
+  try {
+    await api(button.dataset.handoff ? "/api/agent/handoff" : "/api/agent/cancel", { method: "POST", body: { job_id: button.dataset.handoff || button.dataset.cancel, provider: document.querySelector("#provider").value } });
+    await refresh();
+  } catch (error) { showError(error); }
+});
+document.querySelector("#new-session").addEventListener("click", async () => {
+  try { const data = await api("/api/agent/sessions", { method: "POST", body: {} }); await loadSessions(); conversation.value = data.session.id; await refresh(); } catch (error) { showError(error); }
+});
+document.querySelector("#clear-memory").addEventListener("click", async () => {
+  try { await api("/api/agent/sessions/clear", { method: "POST", body: { session_id: conversation.value } }); await refresh(); } catch (error) { showError(error); }
 });
 
 async function boot() {

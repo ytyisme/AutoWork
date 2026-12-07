@@ -48,6 +48,14 @@ def build_launch(task: dict, settings: dict, discovery: dict, cwd: str) -> dict:
         raise ValueError("未找到可执行文件，任务失败且不会改跑其他供应商。")
     else:
         args = _provider_args(task, cfg, cwd)
+        resume = task.get("resume_id") or ""
+        if resume:
+            if provider == "codex":
+                # 全局执行参数保留在 resume 子命令前，沙箱/模型不能因续接丢失。
+                args = args[:-2] + ["resume", resume, "--", prompt]
+            else:
+                insertion = args.index("--") if "--" in args else len(args)
+                args[insertion:insertion] = ["--conversation" if provider == "agy" else "--resume", resume]
         argv = command_argv(discovery, args)
         if discovery["method"] == "cmd_exe":
             warnings.append("本次通过 cmd.exe /d /s /c 调用包装脚本，参数已逐个引用。")
@@ -145,9 +153,9 @@ def _provider_args(task: dict, cfg: dict, cwd: str) -> list[str]:
             output,
             "--permission-mode",
             mode,
-            "--permission-prompts",
-            "none",
         ]
+        if output == "stream-json":
+            args.append("--verbose")
         if model:
             args.extend(["--model", model])
         return args

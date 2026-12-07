@@ -12,7 +12,9 @@ _SECRET = re.compile(
 
 
 def redact(text: str, limit: int = 4000) -> str:
-    cleaned = _SECRET.sub(r"\1\2[已隐藏]", text or "")
+    cleaned = re.sub(r"(?i)(authorization[\"'\s:=]+)(?:Bearer|Basic)\s+[^\s,}\"']+", r"\1[已隐藏]", text or "")
+    cleaned = _SECRET.sub(r"\1\2[已隐藏]", cleaned)
+    cleaned = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b", "[GitHub密钥已隐藏]", cleaned)
     cleaned = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-[已隐藏]", cleaned)
     cleaned = re.sub(r"xai-[A-Za-z0-9_-]{8,}", "xai-[已隐藏]", cleaned)
     if len(cleaned) > limit:
@@ -25,6 +27,23 @@ def decode_chunk(data: bytes, encoding: str) -> str:
         return data.decode(encoding, errors="replace")
     except LookupError:
         return data.decode("utf-8", errors="replace")
+
+
+def measured_usage(provider: str, line: str) -> dict | None:
+    """仅保留供应商结果事件实际报告的 token 字段，缺失仍为未知。"""
+    try:
+        obj = json.loads(line)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(obj, dict) or (obj.get("type") or obj.get("event")) not in {"turn.completed", "result", "end"}:
+        return None
+    usage = obj.get("usage")
+    if provider == "agy" and isinstance(obj.get("result"), dict):
+        usage = obj["result"].get("usage")
+    if not isinstance(usage, dict):
+        return None
+    fields = {key: value for key, value in usage.items() if key in {"input_tokens", "output_tokens", "total_tokens", "cached_input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"} and type(value) is int and value >= 0}
+    return fields or None
 
 
 def parse_line(provider: str, line: str) -> dict | None:

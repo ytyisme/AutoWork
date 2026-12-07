@@ -11,8 +11,13 @@ from pathlib import Path
 from autowork.adapters import build_launch, default_work_dir
 from autowork.discover import discover
 from autowork.events import approval_marker, auth_marker, decode_chunk, parse_line, redact
+from autowork.probes import ProbeBusy, run_probe, remaining_percent
 from autowork.process import child_env, kill_tree, observe_recorded_tree, spawn
 from autowork.store import Store
+
+USAGE_PROBE_SEC = 30 * 60
+# grok 的 usage 只能在交互界面里看，非交互命令读不到，所以不定期跑它。
+USAGE_PROBE_PROVIDERS = ("agy",)
 
 
 def log_text(text: str) -> str:
@@ -36,6 +41,8 @@ class Supervisor:
         self._stop = False
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
+        self._probing: set[str] = set()
+        self._usage_due = 0.0
         self.recovered = 0
 
     def start(self) -> int:
@@ -98,8 +105,11 @@ class Supervisor:
         while not self._stop:
             settings = self.store.settings()
             limit = int(settings["concurrency"])
+            self._maybe_probe_usage(settings)
             while not self._stop and self.store.count_status("running") < limit:
-                task = self.store.take_next_queued(self.boot_id)
+                with self._lock:
+                    blocked = frozenset(self._probing) | {name for name in settings["providers"] if remaining_percent(self.store, name) == 0}
+                task = self.store.take_next_queued(self.boot_id, blocked=blocked)
                 if task is None:
                     break
                 worker = threading.Thread(
@@ -114,12 +124,47 @@ class Supervisor:
             self._wake.wait(0.2)
             self._wake.clear()
 
+    def _maybe_probe_usage(self, settings: dict) -> None:
+        """每 30 分钟读一次 agy 的 /usage。只在这个 CLI 没有运行中的任务时读，读的时候不派任务给它。"""
+        if self._stop or time.monotonic() < self._usage_due:
+            return
+        self._usage_due = time.monotonic() + USAGE_PROBE_SEC
+        busy = self.store.active_providers(("running",))
+        for provider in USAGE_PROBE_PROVIDERS:
+            with self._lock:
+                if provider in self._probing or provider in busy:
+                    continue
+                self._probing.add(provider)
+            threading.Thread(
+                target=self._probe_usage,
+                args=(provider,),
+                name=f"autowork-usage-{provider}",
+                daemon=True,
+            ).start()
+
+    def _probe_usage(self, provider: str) -> None:
+        try:
+            run_probe(provider, "usage", self.store.settings(), self.store, confirm_unverified=True)
+        except (ProbeBusy, ValueError):
+            pass
+        finally:
+            with self._lock:
+                self._probing.discard(provider)
+            self.wake()
+
     def _execute(self, task_id: str) -> None:
         task = self.store.get_task(task_id)
         if task is None:
             return
         settings = self.store.settings()
         try:
+            from autowork.sessions import prepare
+            task["cwd"] = task["cwd"] or str(default_work_dir(self.store.data_dir))
+            task = prepare(self.store, task, settings)
+            task["detail"].setdefault("input_chars", len(task["prompt"]))
+            task["detail"].setdefault("reused_chars", 0)
+            task["detail"].setdefault("usage_measured", None)
+            self.store.update_detail(task_id, task["detail"])
             cwd = task["cwd"] or str(default_work_dir(self.store.data_dir))
             task["claude_permission"] = (task.get("detail") or {}).get("claude_permission") or "plan"
             task["grok_verbatim"] = bool((task.get("detail") or {}).get("grok_verbatim"))
@@ -128,7 +173,7 @@ class Supervisor:
             discovery = discover(task["provider"], settings)
             launch = build_launch(task, settings, discovery, cwd)
         except Exception as exc:
-            self.store.finish(task_id, "failed", error=str(exc))
+            self._failed(task_id, str(exc))
             self._after(settings)
             return
         if task_id in self._cancel or self._stop:
@@ -138,7 +183,7 @@ class Supervisor:
         try:
             proc = spawn(launch["argv"], env=child_env(launch["env"]), cwd=launch["cwd"])
         except OSError as exc:
-            self.store.finish(task_id, "failed", error=f"无法启动进程：{exc}")
+            self._failed(task_id, f"无法启动进程：{exc}")
             self._after(settings)
             return
         detail = dict(task["detail"])
@@ -155,9 +200,19 @@ class Supervisor:
         self._pump(proc, task, settings, encoding)
         self._after(settings)
 
+    def _failed(self, task_id: str, error: str) -> None:
+        from autowork.sessions import complete
+        from autowork.jobs import continue_job
+        with self.store.lock:
+            if self.store.finish(task_id, "failed", error=error):
+                complete(self.store, self.store.get_task(task_id), "")
+        continue_job(self.store, task_id)
+
     def _pump(self, proc, task: dict, settings: dict, encoding: str) -> None:
         task_id = task["id"]
         chunks: list[str] = []
+        native = [task.get("resume_id") or ""]
+        usage = [None]
         lock = threading.Lock()
 
         def reader(stream, name: str) -> None:
@@ -166,6 +221,15 @@ class Supervisor:
                 if not blob:
                     break
                 text = log_text(decode_chunk(blob, encoding))
+                if name == "出":
+                    from autowork.sessions import native_id
+                    captured = native_id(task["provider"], text)
+                    if captured:
+                        native[0] = captured
+                    from autowork.events import measured_usage
+                    observed = measured_usage(task["provider"], text)
+                    if observed:
+                        usage[0] = observed
                 with lock:
                     chunks.append(text)
                     if len(chunks) > 400:
@@ -247,13 +311,21 @@ class Supervisor:
             self._procs.pop(task_id, None)
         fresh = self.store.get_task(task_id)
         status, error = _classify(fresh, proc.returncode, timed_out, cancelled, chunks, kill_result)
-        self.store.finish(task_id, status, exit_code=proc.returncode, error=error)
+        # 完成状态和记忆一起持锁，下一条任务不可在两者之间启动。
+        with self.store.lock:
+            detail = dict(self.store.get_task(task_id)["detail"])
+            detail["usage_measured"] = usage[0]
+            self.store.update_detail(task_id, detail)
+            finished = self.store.finish(task_id, status, exit_code=proc.returncode, error=error)
+            if finished:
+                from autowork.sessions import complete
+                from autowork.jobs import customer_text
+                complete(self.store, self.store.get_task(task_id), customer_text("".join(chunks)), native[0])
+                if status != "unconfirmed":
+                    from autowork.jobs import continue_job
+                    continue_job(self.store, task_id)
         if status == "unconfirmed":
             _reconcile_unconfirmed(self.store, task_id, proc, cancelled, timed_out)
-        else:
-            from autowork.jobs import continue_job
-
-            continue_job(self.store, task_id)
 
     def _after(self, settings: dict) -> None:
         self.store.prune(int(settings["max_tasks"]))

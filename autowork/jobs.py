@@ -14,6 +14,7 @@ from urllib.parse import quote, urlsplit
 from autowork.config import REAL_PROVIDERS
 from autowork.discover import discover_all
 from autowork.intake import clean_task
+from autowork.probes import remaining_percent
 from autowork.routing import route
 from autowork.store import Store, now
 
@@ -34,10 +35,25 @@ _DONE = {"succeeded"}
 _STOP = {"failed", "cancelled", "timed_out", "approval_required", "interrupted", "unconfirmed"}
 
 
-def assignment_view(store: Store, mode: str) -> dict:
+def assignment_view(store: Store, mode: str, body: dict | None = None, owner: str = "") -> dict:
     settings = store.settings()
-    stages, idle = assign(mode, store.profiles(), discover_all(settings), settings.get("qa_provider") or "")
-    return {"mode": mode, "stages": stages, "idle": idle, "providers": _provider_row(stages, idle), "qa_provider": settings.get("qa_provider") or ""}
+    body = body or {}
+    provider = str(body.get("provider") or settings.get("qa_provider") or "") if mode == "qa" else str(body.get("provider") or "")
+    if body.get("images") or mode == "video":
+        provider = "grok"
+    if body.get("session_id"):
+        from autowork.sessions import get, preferred
+        session = get(store, str(body["session_id"]), owner)
+        if not provider:
+            from autowork.adapters import default_work_dir
+            source = str(body.get("source") or session["project"])
+            project = source if session["project"] else str(default_work_dir(store.data_dir))
+            profile = next((p for p in store.profiles() if p["provider"] == session.get("provider")), {})
+            provider = preferred(store, session, settings, {"cwd": project, "model": profile.get("model", ""), "codex_sandbox": "workspace-write" if mode == "code" and session["project"] else "read-only", "agy_sandbox": False, "detail": {"claude_permission": "acceptEdits" if mode == "code" else "plan", "source": source}})
+    strategy = str(body.get("strategy") or settings.get("strategy", "economy"))
+    complexity = str(body.get("complexity") or "中")
+    stages, idle = assign(mode, store.profiles(), discover_all(settings), provider, store.active_providers(("running", "queued")), {name: remaining_percent(store, name) for name in REAL_PROVIDERS}, strategy, complexity)
+    return {"mode": mode, "strategy": strategy, "stages": stages, "idle": idle, "providers": _provider_row(stages, idle), "qa_provider": settings.get("qa_provider") or ""}
 
 
 def create_job(store: Store, body: dict, owner: str = "") -> dict:
@@ -52,8 +68,16 @@ def create_job(store: Store, body: dict, owner: str = "") -> dict:
         raise ValueError("要做的事不能为空，且不超过 2 万字")
     if "\x00" in prompt:
         raise ValueError("内容含有空字节")
+    for old in _load(store):
+        if old.get("owner", "") == owner and old.get("prompt") == prompt and any((store.get_task(stage.get("task_id", "")) or {}).get("status") == "unconfirmed" for stage in old.get("stages", [])):
+            raise ValueError("原任务尚未确认停止，不能重复执行相同内容")
     if images and mode == "qa" and _wants_video(prompt):
         mode = "video"
+    from autowork.sessions import create, get
+    session_id = str(body.get("session_id") or "")
+    session = get(store, session_id, owner) if session_id else None
+    if session and mode == "code" and not body.get("source"):
+        body = {**body, "source": session.get("resource") or session["project"]}
     names: list[str] = []
     if images or mode == "video":
         cwd, names = _store_images(store, images)
@@ -61,8 +85,24 @@ def create_job(store: Store, body: dict, owner: str = "") -> dict:
     else:
         source, source_kind, cwd = _source(mode, str(body.get("source") or "").strip())
     settings = store.settings()
-    qa_provider = "grok" if mode == "qa" and names else (settings.get("qa_provider") or "")
-    stages, idle = assign(mode, store.profiles(), discover_all(settings), qa_provider)
+    if session and mode == "qa" and not names:
+        cwd = session["project"]
+        source = session.get("resource") or session["project"]
+        source_kind = "dir" if cwd else ("url" if source else "")
+    project = cwd if not names and source_kind == "dir" else ""
+    if session is not None and project and session["project"] != str(Path(project).resolve()):
+        raise ValueError("项目与会话不一致，请新建会话")
+    resource = session.get("resource", session["project"]) if session and names else source if source_kind == "url" else project
+    if session is not None and session.get("resource", session["project"]) != resource:
+        raise ValueError("资源与会话不一致，请新建会话")
+    if session is None:
+        session = create(store, owner, project, _title(prompt))
+        session = get(store, session["id"], owner)
+        session["resource"] = resource
+        from autowork.sessions import save
+        save(store, session)
+    assignment = assignment_view(store, mode, {**body, "session_id": session["id"]}, owner)
+    stages, idle = assignment["stages"], assignment["idle"]
     job = {
         "id": str(uuid.uuid4()),
         "mode": mode,
@@ -77,9 +117,13 @@ def create_job(store: Store, body: dict, owner: str = "") -> dict:
         "idle": idle,
         "owner": owner,
         "images": names,
+        "session_id": session["id"],
+        "session_generation": session["generation"],
+        "strategy": assignment["strategy"],
     }
-    _enqueue(store, job, 0, "")
-    _save_new(store, job)
+    with store.lock:
+        _enqueue(store, job, 0, "")
+        _save_new(store, job)
     return present(store, job)
 
 
@@ -98,7 +142,7 @@ def continue_job(store: Store, task_id: str) -> dict | None:
     job_id = (task.get("detail") or {}).get("job_id")
     if not job_id:
         return None
-    with _LOCK:
+    with store.lock, _LOCK:
         jobs = _load(store)
         job = next((item for item in jobs if item["id"] == job_id), None)
         if job is None or job.get("status") in {"cancelled", "failed"}:
@@ -126,7 +170,7 @@ def continue_job(store: Store, task_id: str) -> dict | None:
 
 
 def cancel_job(store: Store, job_id: str) -> list[str]:
-    with _LOCK:
+    with store.lock, _LOCK:
         jobs = _load(store)
         job = next((item for item in jobs if item["id"] == job_id), None)
         if job is None:
@@ -146,6 +190,28 @@ def cancel_job(store: Store, job_id: str) -> list[str]:
         return running
 
 
+def handoff_job(store: Store, job_id: str, owner: str, provider: str) -> dict:
+    """用户明确交接尚未启动的步骤；先取消原队列记录，不复制已完成步骤。"""
+    if provider not in REAL_PROVIDERS:
+        raise ValueError("请先手动选择交接 AI")
+    with store.lock, _LOCK:
+        jobs = _load(store)
+        job = next((item for item in jobs if item["id"] == job_id and item.get("owner", "") == owner), None)
+        if not job or job.get("status") != "running":
+            raise ValueError("没有可交接的排队工单")
+        stage = next((item for item in job["stages"] if (store.get_task(item.get("task_id", "")) or {}).get("status") == "queued"), None)
+        if not stage or job.get("images") or job["mode"] == "video":
+            raise ValueError("仅尚未启动的文字/代码步骤可交接；运行中请先停止，图片视频仍由 Grok 处理")
+        previous_id = stage["task_id"]
+        if not store.cancel_if_queued(previous_id):
+            raise ValueError("原步骤已经启动，请先停止后再处理")
+        stage.setdefault("previous_task_ids", []).append(previous_id)
+        stage.update(provider=provider, name=NAMES[provider], reason="用户明确交接；原排队步骤已取消，不会稍后重复执行。")
+        _enqueue(store, job, job["stages"].index(stage), _previous_text(store, job))
+        _store(store, jobs)
+        return present(store, job)
+
+
 def present(store: Store, job: dict) -> dict:
     view = json.loads(json.dumps(job))
     for stage in view["stages"]:
@@ -157,6 +223,9 @@ def present(store: Store, job: dict) -> dict:
             continue
         stage["status"] = task["status"]
         stage["error"] = task.get("error") or ""
+        if task["status"] == "queued":
+            quota = remaining_percent(store, task["provider"])
+            stage["wait_reason"] = "已知额度为零，等待有效额度更新；可停止或明确交接，原步骤不会自动改派。" if quota == 0 else "排队等待 CLI 或本会话前序工单；启动时读取最新会话结果。"
         stage["text"] = _stage_text(store, stage)
     _publish_videos(view.get("cwd") or "", _job_log(store, view))
     if view.get("status") == "running":
@@ -172,39 +241,86 @@ def present(store: Store, job: dict) -> dict:
     view["result"] = _stage_text(store, last) if view.get("status") == "succeeded" and last else ""
     view["providers"] = _provider_row(view["stages"], view.get("idle") or [])
     view["videos"] = _video_names(view.get("cwd") or "")
+    if view.get("session_id"):
+        from autowork.sessions import get, public
+        view["session"] = public(get(store, view["session_id"], view.get("owner", "")))
+    for stage in view["stages"]:
+        task = store.get_task(stage.get("task_id", ""))
+        if task:
+            detail = task.get("detail") or {}
+            stage["continuity"] = detail.get("continuity", "等待调度时确定续接")
+            stage["statistics"] = {key: detail.get(key) for key in ("input_chars", "reused_chars", "usage_measured")}
     view.pop("cwd", None)
     return view
 
 
-def assign(mode: str, profiles: list[dict], discoveries: dict[str, dict], qa_provider: str = "") -> tuple[list[dict], list[dict]]:
+def assign(
+    mode: str,
+    profiles: list[dict],
+    discoveries: dict[str, dict],
+    qa_provider: str = "",
+    busy: frozenset | set = frozenset(),
+    quota: dict | None = None,
+    strategy: str = "collaborate",
+    complexity: str = "中",
+) -> tuple[list[dict], list[dict]]:
     roles = ROLE_KIND.get(mode)
     if not roles:
         raise ValueError("请选择问答或改代码")
+    if strategy not in {"economy", "balanced", "collaborate"} or complexity not in {"低", "中", "高"}:
+        raise ValueError("策略或复杂度无效")
+    if mode == "code" and strategy != "collaborate":
+        roles = ROLE_KIND["code"][1:3] if strategy == "balanced" and complexity == "高" else ROLE_KIND["code"][1:2]
     if mode == "video":
         return _forced_video(profiles, discoveries), _idle_except("grok", profiles, discoveries)
+    if qa_provider and qa_provider not in REAL_PROVIDERS:
+        raise ValueError("CLI 无效")
     if mode == "qa" and qa_provider:
         if qa_provider not in REAL_PROVIDERS:
             raise ValueError("问答 CLI 无效")
         return _forced_answer(qa_provider, profiles, discoveries), _idle_except(qa_provider, profiles, discoveries)
     scored: dict[str, dict] = {}
     for provider in REAL_PROVIDERS:
-        profile = next((item for item in profiles if item.get("provider") == provider and item.get("enabled")), None)
+        profile = next((item for item in profiles if item.get("provider") == provider and (item.get("enabled") or provider == qa_provider)), None)
         if profile is None:
             continue
         scored[provider] = profile
+    if not scored:
+        raise ValueError("没有可用的本地档案")
+    if qa_provider and qa_provider not in scored:
+        raise ValueError("指定的 CLI 缺少本地档案")
+    quota = quota or {}
+    usable = {name for name in scored if discoveries.get(name, {}).get("state") == "ready" and quota.get(name) != 0}
+    if usable:
+        allowed = usable | ({qa_provider} if qa_provider else set())
+        scored = {name: profile for name, profile in scored.items() if name in allowed}
+    elif len(roles) > 1:
+        scored = {name: profile for name, profile in scored.items() if name == qa_provider}
     if len(scored) < len(roles):
-        raise ValueError("启用的 CLI 不够分配这些步骤")
+        raise ValueError("可用的不同 CLI 不足以完成独立分工；请选择省额度策略，或明确选择需要等待的 CLI。")
     remaining = set(scored)
     pending = list(roles)
     chosen: dict[str, dict] = {}
+    auto_qa = mode == "qa" and not qa_provider
+
+    def rank(name: str, kind: str) -> tuple:
+        base = (_kind_score(scored[name], kind), scored[name].get("preference", 0), name)
+        known = quota.get(name)
+        if strategy == "collaborate" and mode == "code":
+            return (discoveries.get(name, {}).get("state") == "ready", known != 0) + base
+        return (discoveries.get(name, {}).get("state") == "ready", known != 0, kind in scored[name].get("capabilities", []), -float(scored[name].get("cost", 50)), name not in busy, known if known is not None else -1) + base
+
     while pending:
         pick_role = None
         pick_provider = None
-        pick_gap = -1
+        pick_gap = -float("inf")
         pick_score = -1
         for role, _label, kind in pending:
-            ordered = sorted(remaining, key=lambda name: (_kind_score(scored[name], kind), scored[name].get("preference", 0), name), reverse=True)
+            candidates = remaining - {qa_provider} if role != "code" and mode == "code" and qa_provider in remaining and any(item[0] == "code" for item in pending) else remaining
+            ordered = sorted(candidates or remaining, key=lambda name: rank(name, kind), reverse=True)
             best = ordered[0]
+            if qa_provider and role == "code" and qa_provider in remaining:
+                best = qa_provider
             best_score = _kind_score(scored[best], kind)
             second = _kind_score(scored[ordered[1]], kind) if len(ordered) > 1 else 0
             gap = best_score - second
@@ -222,6 +338,18 @@ def assign(mode: str, profiles: list[dict], discoveries: dict[str, dict], qa_pro
         provider = chosen[role]["provider"]
         discovery = discoveries.get(provider) or {}
         ready = discovery.get("state") == "ready"
+        reason = f"{label}交给 {NAMES.get(provider, provider)}，本地档案里「{kind}」是 {chosen[role]['score']} 分。"
+        if qa_provider:
+            reason += "优先明确选择或有效原会话；忙时排队。"
+        elif strategy != "collaborate":
+            reason += "按可用性、额度和低成本档案选择。"
+        if auto_qa:
+            if provider in busy:
+                reason += "这个 CLI 正忙，排队等它空闲。"
+            elif quota.get(provider) is not None:
+                reason += f"空闲，剩余额度 {quota[provider]:.0f}%。"
+            else:
+                reason += "空闲，额度未知，不推算可用额度。"
         stages.append(
             {
                 "role": role,
@@ -234,7 +362,7 @@ def assign(mode: str, profiles: list[dict], discoveries: dict[str, dict], qa_pro
                 "task_id": "",
                 "status": "waiting",
                 "error": "" if ready else "本机还没找到这个 CLI，开始后这一步会失败，不会改派给别人。",
-                "reason": f"{label}交给 {NAMES.get(provider, provider)}，本地档案里「{kind}」是 {chosen[role]['score']} 分。",
+                "reason": reason,
             }
         )
     idle = [
@@ -557,6 +685,33 @@ def _wants_video(prompt: str) -> bool:
     return bool(re.search(r"(生成|制作|做成|变成|转成|做个|做一个|出个|拍个).*(视频|动画)|图生视频", text))
 
 
+_CN_NUM = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _video_duration(prompt: str) -> int:
+    """从描述里读时长，工具只接受 1–15 秒；没写就用 6。"""
+    text = re.sub(r"\s+", "", prompt)
+    match = re.search(r"(\d{1,2})\s*秒", text)
+    if match:
+        return max(1, min(15, int(match.group(1))))
+    match = re.search(r"([一二两三四五六七八九十零〇]{1,3})\s*秒", text)
+    if match:
+        raw = match.group(1)
+        if raw == "十":
+            value = 10
+        elif raw.startswith("十"):
+            value = 10 + _CN_NUM.get(raw[1], 0)
+        elif raw.endswith("十") and len(raw) == 2:
+            value = _CN_NUM.get(raw[0], 0) * 10
+        elif "十" in raw:
+            left, _, right = raw.partition("十")
+            value = _CN_NUM.get(left, 1) * 10 + _CN_NUM.get(right, 0)
+        else:
+            value = _CN_NUM.get(raw, 6)
+        return max(1, min(15, value))
+    return 6
+
+
 def _title(prompt: str) -> str:
     line = prompt.splitlines()[0].strip()
     return line[:40] or "未命名"
@@ -564,6 +719,11 @@ def _title(prompt: str) -> str:
 
 def _enqueue(store: Store, job: dict, index: int, previous: str) -> None:
     stage = job["stages"][index]
+    if job.get("session_id"):
+        from autowork.sessions import get
+        get(store, job["session_id"], job.get("owner", ""))
+        # 原生续接/最新会话摘要已经管理前序结果，不再重复粘贴阶段日志。
+        previous = ""
     prompt = _prompt(job, stage, previous)
     cwd = job.get("cwd") or ""
     sandbox = "workspace-write" if stage["role"] == "code" and job.get("source_kind") == "dir" else "read-only"
@@ -594,6 +754,15 @@ def _enqueue(store: Store, job: dict, index: int, previous: str) -> None:
             "fixture_mode": None,
             "detail": {
                 "job_id": job["id"],
+                "user_goal": job["prompt"],
+                "queue_order": job.get("queue_order", 0),
+                "stage_index": index,
+                "source": job.get("source", ""),
+                "handoff_chars": len(previous),
+                "prompt_without_handoff": _prompt(job, stage, ""),
+                "session_id": job.get("session_id", ""),
+                "session_owner": job.get("owner", ""),
+                "session_generation": job.get("session_generation", 0),
                 "role": stage["role"],
                 "routing": decision,
                 "warnings": decision.get("warnings") or [],
@@ -606,18 +775,23 @@ def _enqueue(store: Store, job: dict, index: int, previous: str) -> None:
     )
     stage["task_id"] = task["id"]
     stage["status"] = "queued"
+    if not job.get("queue_order"):
+        job["queue_order"] = task["seq"]
+        detail = dict(task["detail"], queue_order=task["seq"])
+        store.update_detail(task["id"], detail)
 
 
 def _prompt(job: dict, stage: dict, previous: str) -> str:
     ask = job["prompt"]
     if job["mode"] == "video":
         names = "、".join(job.get("images") or [])
+        seconds = _video_duration(ask)
         return (
             "只调用一次 reference_to_video，成功后立刻结束。"
             "不要再调用，不要复制、重命名或读取视频。工具会自己保存文件。\n"
             f"描述：{ask}\n"
             f"图片：{names}。第一张作为 first_frame，其余作为 images。"
-            "aspect_ratio 用 9:16，duration 用 6。"
+            f"aspect_ratio 用 9:16，duration 必须用 {seconds}，不要改成别的秒数。"
         )
     if job["mode"] == "qa" and job.get("images"):
         names = "、".join(job["images"])
@@ -637,11 +811,11 @@ def _prompt(job: dict, stage: dict, previous: str) -> str:
         )
     if stage["role"] == "code":
         return (
-            f"你只负责按计划改代码。\n仓库：{where}\n\n客户要求：\n{ask}\n\n规划：\n{previous or '（没有规划文字）'}\n\n"
-            "请直接改这个仓库。"
+            f"请完成本轮代码任务。\n仓库：{where}\n\n客户要求：\n{ask}\n\n前序结果：\n{previous or '如有前序结果，以注入的会话摘要为准。'}\n\n"
+            "请复用现有实现直接修改，完成必要自查与定向验证，报告结果。不要调用其他模型或代理。"
         )
     return (
-        f"你只负责审查，不要再改文件。\n仓库：{where}\n\n客户要求：\n{ask}\n\n前面的结果：\n{previous or '（没有前序文字）'}\n\n"
+        f"你只负责审查，不要再改文件。\n仓库：{where}\n\n客户要求：\n{ask}\n\n前面的结果：\n{previous or '以注入的会话摘要和当前代码为准。'}\n\n"
         "请给客户一个结论：通过，或者不通过。不通过就列出必须改的问题。"
     )
 
@@ -654,7 +828,8 @@ def _previous_text(store: Store, job: dict) -> str:
         text = _stage_text(store, stage)
         if text:
             chunks.append(f"{stage['label']}：\n{text}")
-    return "\n\n".join(chunks)[-8000:]
+    from autowork.memory import clean
+    return clean("\n\n".join(chunks), 1000)
 
 
 def _stage_text(store: Store, stage: dict | None) -> str:
@@ -788,7 +963,7 @@ def _store(store: Store, jobs: list[dict]) -> None:
 
 
 def _save_new(store: Store, job: dict) -> None:
-    with _LOCK:
+    with store.lock, _LOCK:
         jobs = _load(store)
         jobs.insert(0, job)
         _store(store, jobs)

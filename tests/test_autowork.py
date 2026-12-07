@@ -18,6 +18,7 @@ import threading
 import time
 import unittest
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -297,7 +298,8 @@ class RoutingAndAdapterTests(unittest.TestCase):
         self.assertEqual({item["provider"] for item in idle}, {"agy", "grok"})
         names = [item["name"] for item in stages] + [item["name"] for item in idle]
         self.assertIn("Claude", names)
-        answer, _rest = assign("qa", clone_profiles(), discoveries)
+        # agy 有已知额度（59%），排在额度未知的 CLI 前面。
+        answer, _rest = assign("qa", clone_profiles(), discoveries, "", frozenset(), {"agy": 59.0})
         self.assertEqual(answer[0]["provider"], "agy")
 
     def test_rihui_users_stay_in_config_file(self):
@@ -344,7 +346,11 @@ class RoutingAndAdapterTests(unittest.TestCase):
                 task = store.get_task(job["stages"][0]["task_id"])
                 self.assertIn("reference_to_video", task["prompt"])
                 self.assertIn("只调用一次", task["prompt"])
+                self.assertIn("duration 必须用 6", task["prompt"])
                 self.assertNotIn("video.mp4", task["prompt"])
+                long_job = create_job(store, {"mode": "qa", "prompt": "生成15秒视频，海边走路", "images": [{"data": png}]}, owner="rihui")
+                long_task = store.get_task(long_job["stages"][0]["task_id"])
+                self.assertIn("duration 必须用 15", long_task["prompt"])
                 self.assertTrue(task["detail"]["grok_video"])
                 self.assertFalse(task["detail"]["grok_verbatim"])
                 self.assertTrue((Path(task["cwd"]) / "1.png").is_file())
@@ -372,6 +378,112 @@ class RoutingAndAdapterTests(unittest.TestCase):
                 self.assertTrue((Path(task["cwd"]) / "1.png").is_file())
             finally:
                 store.close()
+
+    def test_same_cli_waits_in_queue_order_while_others_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            try:
+                def add(provider: str, text: str) -> str:
+                    spec = clean_task(
+                        {"title": text, "prompt": text, "kind": "问答", "complexity": "低", "provider": "fixture", "fixture_mode": "success", "timeout_sec": 30},
+                        store.settings(),
+                        store.data_dir,
+                        allow_internal_modes=True,
+                    )
+                    fields = _materialize(spec, _decide(store, spec))
+                    fields["provider"] = provider
+                    return store.insert_task(fields)["id"]
+
+                first = add("grok", "第一个问题")
+                second = add("grok", "第二个问题")
+                third = add("agy", "第三个问题")
+                self.assertEqual(store.take_next_queued("t")["id"], first)
+                self.assertEqual(store.take_next_queued("t")["id"], third)
+                self.assertIsNone(store.take_next_queued("t"))
+                self.assertTrue(store.finish(first, "succeeded"))
+                self.assertEqual(store.take_next_queued("t")["id"], second)
+            finally:
+                store.close()
+
+    def test_video_duration_reads_arabic_and_chinese_seconds(self):
+        from autowork.jobs import _video_duration
+
+        self.assertEqual(_video_duration("生成15秒视频"), 15)
+        self.assertEqual(_video_duration("生成五秒视频"), 5)
+        self.assertEqual(_video_duration("生成十二秒视频"), 12)
+        self.assertEqual(_video_duration("生成视频"), 6)
+        self.assertEqual(_video_duration("生成99秒视频"), 15)
+
+    def test_agy_usage_reads_the_tightest_remaining_percent(self):
+        from autowork.probes import _agy_remaining
+
+        payload = {
+            "status": "SUCCESS",
+            "response": "Gemini Models\tWeekly Limit Remaining\t59%\t2026-12-09T02:16:21Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T21:43:37Z\n"
+            "Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n",
+        }
+        self.assertEqual(_agy_remaining(payload), 59.0)
+        self.assertIsNone(_agy_remaining({"response": "没有配额行"}))
+
+    def test_shared_quota_borrows_the_partner_sample(self):
+        from autowork.probes import remaining_percent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            try:
+                sampled = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+                store.set_kv("probe:cursor:usage", json.dumps({"sampled_at": sampled, "remaining_percent": 40.0}))
+                self.assertEqual(remaining_percent(store, "grok"), 40.0)
+                self.assertEqual(remaining_percent(store, "cursor"), 40.0)
+                self.assertIsNone(remaining_percent(store, "codex"))
+            finally:
+                store.close()
+
+    def test_queue_skips_blocked_cli_while_probing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            try:
+                def add(provider: str) -> str:
+                    spec = clean_task(
+                        {"title": provider, "prompt": provider, "kind": "问答", "complexity": "低", "provider": "fixture", "fixture_mode": "success", "timeout_sec": 30},
+                        store.settings(),
+                        store.data_dir,
+                        allow_internal_modes=True,
+                    )
+                    fields = _materialize(spec, _decide(store, spec))
+                    fields["provider"] = provider
+                    return store.insert_task(fields)["id"]
+
+                agy_task = add("agy")
+                grok_task = add("grok")
+                self.assertEqual(store.take_next_queued("t", blocked=frozenset({"agy"}))["id"], grok_task)
+                self.assertIsNone(store.take_next_queued("t", blocked=frozenset({"agy"})))
+                self.assertEqual(store.take_next_queued("t")["id"], agy_task)
+            finally:
+                store.close()
+
+    def test_auto_qa_prefers_idle_then_known_quota(self):
+        from autowork.jobs import assign
+
+        profiles = clone_profiles()
+        for item in profiles:
+            if item["provider"] in {"agy", "grok"}:
+                item["enabled"] = True
+                item["suitability"]["问答"] = 80
+            else:
+                item["enabled"] = False
+        ready = {name: {"state": "ready"} for name in ("agy", "grok", "cursor", "codex", "claude")}
+
+        def pick(busy, quota):
+            stages, _ = assign("qa", profiles, ready, "", frozenset(busy), quota)
+            return stages[0]["provider"]
+
+        self.assertEqual(pick(set(), {"agy": 59.0, "grok": None}), "agy")
+        self.assertEqual(pick(set(), {"agy": 10.0, "grok": 50.0}), "grok")
+        self.assertEqual(pick({"agy"}, {"agy": 59.0, "grok": None}), "grok")
+        # 额度未知时按本地能力/偏好，不把订阅价格当作可用额度。
+        self.assertEqual(pick(set(), {}), "agy")
 
     def test_image_bytes_do_not_fill_the_log(self):
         from autowork.supervisor import log_text
@@ -658,9 +770,10 @@ class SchedulerTests(unittest.TestCase):
             for index in range(3)
         ]
         self.supervisor.wake()
-        self.assertTrue(wait_until(lambda: sum(path.exists() for path in reads) == 2 and self.store.get_task(tasks[2]["id"])["status"] == "queued", 8))
-        self.assertLessEqual(self.store.count_status("running"), 2)
-        self.assertFalse(reads[2].exists())
+        # 同一个 CLI 同一时间只跑一个，后面的排队等它结束。
+        self.assertTrue(wait_until(lambda: reads[0].exists() and all(self.store.get_task(item["id"])["status"] == "queued" for item in tasks[1:]), 8))
+        self.assertEqual(self.store.count_status("running"), 1)
+        self.assertFalse(reads[1].exists())
         self.assertTrue(self.supervisor.cancel(tasks[2]["id"]))
         release.write_text("go", encoding="utf-8")
         self.assertTrue(wait_until(lambda: all(self.store.get_task(item["id"])["status"] not in {"queued", "running"} for item in tasks), 8))
@@ -668,6 +781,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(reads[2].exists())
         self.assertEqual(self.store.get_task(tasks[0]["id"])["status"], "succeeded")
         self.assertEqual(self.store.get_task(tasks[1]["id"])["status"], "succeeded")
+        self.assertTrue(reads[1].exists())
 
     def test_restart_does_not_adopt_or_kill_recorded_process(self):
         ready = Path(self.tmp.name) / "orphan.ready"

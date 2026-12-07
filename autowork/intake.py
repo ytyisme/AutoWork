@@ -53,6 +53,8 @@ def apply_settings(current: dict, patch: dict) -> dict:
     if sum(cleaned_weights.values()) <= 0:
         raise ValueError("路由权重之和必须大于 0")
     merged["routing_weights"] = cleaned_weights
+    if merged.get("strategy", "economy") not in {"economy", "balanced", "collaborate"}:
+        raise ValueError("策略无效")
     qa_provider = str(merged.get("qa_provider") or "")
     if qa_provider and qa_provider not in REAL_PROVIDERS:
         raise ValueError("问答 CLI 无效")

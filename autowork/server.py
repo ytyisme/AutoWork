@@ -144,6 +144,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch_read(self, path: str, query: str) -> None:
         store: Store = self.server.store
+        if path == "/api/sessions":
+            from autowork.sessions import list_sessions
+            self._send(200, {"sessions": list_sessions(store, "")})
+            return
+        if path == "/api/memory":
+            from autowork.memory import view
+            self._send(200, {"memories": view(store, parse_qs(query).get("owner", [""])[0])})
+            return
         if path == "/api/overview":
             self._send(200, overview_payload(self.server))
             return
@@ -175,7 +183,7 @@ class Handler(BaseHTTPRequestHandler):
 
             mode = parse_qs(query).get("mode", ["qa"])[0]
             try:
-                self._send(200, assignment_view(store, mode))
+                self._send(200, assignment_view(store, mode, {key: values[0] for key, values in parse_qs(query).items()}))
             except ValueError as exc:
                 self._send(400, {"error": str(exc)})
             return
@@ -204,6 +212,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         store: Store = self.server.store
         try:
+            if path == "/api/sessions":
+                from autowork.sessions import create
+                self._send(201, {"session": create(store, "", str(body.get("project") or ""), str(body.get("title") or "新会话"))})
+                return
+            if path == "/api/sessions/clear":
+                from autowork.sessions import clear
+                self._send(200, {"session": clear(store, str(body.get("session_id") or ""), "")})
+                return
+            if path == "/api/memory":
+                from autowork.memory import edit
+                self._send(200, {"text": edit(store, str(body.get("owner") or ""), str(body.get("scope") or ""), str(body.get("identity") or ""), str(body.get("text") or ""))})
+                return
+            if path == "/api/local":
+                from autowork.local import execute
+                self._send(200, execute(str(body.get("operation") or ""), str(body.get("project") or "")))
+                return
+            if path == "/api/assignment":
+                from autowork.jobs import assignment_view
+                self._send(200, assignment_view(store, str(body.get("mode") or "qa"), body))
+                return
             if path == "/api/tasks/preview":
                 spec = clean_task(body, store.settings(), store.data_dir)
                 self._send(200, {"routing": _decide(store, spec)})
@@ -214,6 +242,12 @@ class Handler(BaseHTTPRequestHandler):
                 job = create_job(store, body)
                 self.server.supervisor.wake()
                 self._send(201, {"job": job})
+                return
+            if path == "/api/jobs/handoff":
+                from autowork.jobs import handoff_job
+                job = handoff_job(store, str(body.get("job_id") or ""), "", str(body.get("provider") or ""))
+                self.server.supervisor.wake()
+                self._send(200, {"job": job})
                 return
             if path == "/api/tasks":
                 spec = clean_task(body, store.settings(), store.data_dir)
@@ -328,6 +362,21 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/agent/session" and not mutating:
                 self._send(200, {"user": user})
                 return
+            if path == "/api/agent/sessions":
+                from autowork.sessions import create, list_sessions
+                if mutating:
+                    body = self._read_json()
+                    if body is not None:
+                        self._send(201, {"session": create(store, user["username"], "", str(body.get("title") or "新会话"))})
+                else:
+                    self._send(200, {"sessions": list_sessions(store, user["username"])})
+                return
+            if path == "/api/agent/sessions/clear" and mutating:
+                from autowork.sessions import clear
+                body = self._read_json()
+                if body is not None:
+                    self._send(200, {"session": clear(store, str(body.get("session_id") or ""), user["username"])})
+                return
             if path == "/api/agent/thread" and not mutating:
                 self._send(200, {"jobs": thread(store, user["username"]), "user": user})
                 return
@@ -345,9 +394,26 @@ class Handler(BaseHTTPRequestHandler):
                 images = body.get("images") or []
                 if images and not isinstance(images, list):
                     raise ValueError("图片格式无效")
-                job = ask(store, user["username"], str(body.get("prompt") or ""), images)
+                job = ask(store, user["username"], str(body.get("prompt") or ""), images, str(body.get("session_id") or ""), str(body.get("provider") or ""))
                 self.server.supervisor.wake()
                 self._send(201, {"job": job})
+                return
+            if path in {"/api/agent/cancel", "/api/agent/handoff"} and mutating:
+                from autowork.jobs import cancel_job, handoff_job, list_jobs
+                body = self._read_json()
+                if body is None:
+                    return
+                job_id = str(body.get("job_id") or "")
+                if not any(item["id"] == job_id for item in list_jobs(store, user["username"])):
+                    raise ValueError("没有这张工单，或无权访问")
+                if path.endswith("handoff"):
+                    job = handoff_job(store, job_id, user["username"], str(body.get("provider") or ""))
+                    self.server.supervisor.wake()
+                    self._send(200, {"job": job})
+                else:
+                    for task_id in cancel_job(store, job_id):
+                        self.server.supervisor.cancel(task_id)
+                    self._send(200, {"ok": True})
                 return
         except PermissionError as exc:
             self._send(401, {"error": str(exc)})
@@ -512,6 +578,8 @@ def overview_payload(server: AppServer) -> dict:
     store: Store = server.store
     settings = store.settings()
     statuses = ("queued", "running", "succeeded", "failed", "cancelled", "timed_out", "approval_required", "interrupted", "unconfirmed")
+    from autowork.probes import remaining_percent
+    busy = store.active_providers(("running",))
     return {
         "version": __version__,
         "platform": sys.platform,
@@ -521,7 +589,7 @@ def overview_payload(server: AppServer) -> dict:
         "concurrency": settings["concurrency"],
         "counts": {status: store.count_status(status) for status in statuses},
         "recent": store.list_tasks(8),
-        "quotas": [quota_view(name, store) for name in ("agy", "grok", "cursor", "codex", "claude")],
+        "quotas": [{**quota_view(name, store), "remaining_percent": remaining_percent(store, name), "busy": name in busy} for name in ("agy", "grok", "cursor", "codex", "claude")],
         "local_estimate": store.local_estimate(),
         "fallback": "任务开始之后如果失败、超时或遇到限额，就停在当前状态，不会自动换一个 CLI 重跑。",
         "recovered": server.supervisor.recovered,

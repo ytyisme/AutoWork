@@ -25,6 +25,7 @@
       </form>
     </section>
     <section id="chat" hidden>
+      <div class="session-controls"><label>会话<select id="conversation"><option value="">历史 / 新会话</option></select></label><button id="new-session" type="button">新建</button><button id="clear-memory" type="button">清除记忆</button><label>AI<select id="provider"><option value="">自动 / 原会话</option><option value="agy">Antigravity</option><option value="grok">Grok</option><option value="cursor">Cursor</option><option value="codex">Codex</option><option value="claude">Claude</option></select></label></div>
       <div id="thread" class="thread"></div>
       <form id="ask" class="composer">
         <div id="picks" class="picks"></div>
@@ -32,7 +33,7 @@
           <button type="button" id="add-image" class="icon-btn" aria-label="添加图片">+</button>
           <input id="images" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple hidden>
           <input name="prompt" class="ask-input" placeholder="输入框" enterkeyhint="send" autocomplete="off">
-          <span class="model">Grok</span>
+          <span class="model">AI</span>
           <button type="submit" class="send" aria-label="发送">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V6M12 6l-6 6M12 6l6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>

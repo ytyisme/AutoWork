@@ -6,6 +6,10 @@ import copy
 
 PROVIDERS = ("agy", "grok", "cursor", "codex", "claude", "fixture")
 REAL_PROVIDERS = ("agy", "grok", "cursor", "codex", "claude")
+# 历史订阅参考（美元/月）；不推算账户余额，也不参与自动派单。
+PLAN_USD = {"agy": 20, "grok": 100, "cursor": 100, "codex": 100, "claude": 20}
+# 共用同一份额度的 CLI。任一成员读到的剩余额度，对整组都有效。
+SHARED_QUOTA = (("grok", "cursor"),)
 KINDS = ("问答", "仓库修改", "审查", "长任务")
 COMPLEXITIES = ("低", "中", "高")
 FIXTURE_MODES = (
@@ -88,6 +92,7 @@ WHICH_NAMES = {
 
 def default_settings() -> dict:
     return {
+        "strategy": "economy",
         "concurrency": 2,
         "default_timeout_sec": 600,
         "max_log_bytes": 262144,
